@@ -31,6 +31,8 @@ from scraper_core import (
 OUTPUT_DIR  = Path("output")
 NOMBRE_XLSX = OUTPUT_DIR / "contratos.xlsx"
 
+OUTPUT_DIR.mkdir(exist_ok=True)
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",

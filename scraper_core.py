@@ -210,12 +210,11 @@ def parse_años(args: list[str]) -> list[int]:
 # ---------------------------------------------------------------------------
 
 from selenium import webdriver
+from selenium.common.exceptions import NoSuchElementException, TimeoutException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.firefox.options import Options
-from selenium.webdriver.firefox.service import Service
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from webdriver_manager.firefox import GeckoDriverManager
 
 log = logging.getLogger(__name__)
 
@@ -225,8 +224,8 @@ def init_driver() -> webdriver.Firefox:
     options.add_argument("--headless")
     options.add_argument("--width=1920")
     options.add_argument("--height=1080")
-    service = Service(GeckoDriverManager().install())
-    driver = webdriver.Firefox(service=service, options=options)
+    # Selenium Manager localiza o descarga geckodriver (sin depender de la API de GitHub)
+    driver = webdriver.Firefox(options=options)
     driver.set_page_load_timeout(120)
     return driver
 
@@ -243,7 +242,117 @@ def _get_with_retry(driver, url: str, max_intentos: int = 3, espera: int = 15) -
             time.sleep(espera)
 
 
-def scrape(url_perfil: str, fecha_desde: str, fecha_hasta: str = "") -> tuple:
+ID_BASE        = "viewns_Z7_AVEQAI930GRPE02BR764FO30G0_"
+XPATH_FILAS    = "//table//tr[.//td[contains(@class,'tdImporte')]]"
+MAX_INTENTOS   = 3
+ESPERA_REINTENTO = 30   # segundos entre intentos completos
+
+
+class SinResultados(Exception):
+    """La búsqueda no devolvió ningún contrato."""
+
+
+class ScrapeIncompleto(Exception):
+    """No se pudieron recorrer todas las páginas o registros que anuncia la web."""
+
+
+def _abrir_busqueda(driver, url_perfil: str, fecha_desde: str, fecha_hasta: str = "") -> None:
+    """Abre el perfil, filtra contratos menores por fecha y espera los resultados."""
+    wait = WebDriverWait(driver, 30)
+    _get_with_retry(driver, url_perfil)
+
+    wait.until(EC.element_to_be_clickable(
+        (By.ID, f"{ID_BASE}:perfilComp:linkPrepContratosMenores")
+    )).click()
+    log.info("Tab 'Contratos Menores' pulsado.")
+
+    campo_fecha = wait.until(EC.presence_of_element_located(
+        (By.ID, f"{ID_BASE}:form1:textMinFecAnuncioMAQ2")
+    ))
+    campo_fecha.clear()
+    campo_fecha.send_keys(fecha_desde)
+
+    if fecha_hasta:
+        campo_hasta = driver.find_element(By.ID, f"{ID_BASE}:form1:textMaxFecAnuncioMAQ")
+        campo_hasta.clear()
+        campo_hasta.send_keys(fecha_hasta)
+        log.info(f"Fecha hasta: {fecha_hasta}")
+
+    wait.until(EC.element_to_be_clickable(
+        (By.ID, f"{ID_BASE}:form1:busReasProc18")
+    )).click()
+    log.info("Búsqueda iniciada...")
+
+    try:
+        wait.until(EC.presence_of_element_located((By.XPATH, XPATH_FILAS)))
+    except TimeoutException as exc:
+        raise SinResultados(f"Sin contratos desde {fecha_desde}") from exc
+
+
+def _leer_entero(driver, sufijo_id: str) -> int:
+    texto = driver.find_element(By.ID, f"{ID_BASE}:form1:{sufijo_id}").text
+    return int(re.sub(r"\D", "", texto))
+
+
+def _recorrer_paginas(driver):
+    """Genera (página, filas) y comprueba contra los totales que publica la web.
+    Lanza ScrapeIncompleto en vez de terminar en silencio con datos parciales.
+    """
+    total_registros = _leer_entero(driver, "textTotalVis")
+    try:
+        total_paginas = _leer_entero(driver, "textTotalPaginaasdasd")
+    except (NoSuchElementException, ValueError):
+        total_paginas = 1   # con una sola página puede no haber paginador
+    log.info(f"La web anuncia {total_registros} contratos en {total_paginas} página(s).")
+
+    vistos = 0
+    for pagina in range(1, total_paginas + 1):
+        filas = driver.find_elements(By.XPATH, XPATH_FILAS)
+        vistos += len(filas)
+        yield pagina, filas
+
+        if pagina < total_paginas:
+            try:
+                siguiente = WebDriverWait(driver, 30).until(EC.element_to_be_clickable(
+                    (By.ID, f"{ID_BASE}:form1:siguienteLink")
+                ))
+                driver.execute_script("arguments[0].scrollIntoView();", siguiente)
+                siguiente.click()
+                WebDriverWait(driver, 60).until(EC.staleness_of(siguiente))
+                WebDriverWait(driver, 30).until(
+                    EC.presence_of_element_located((By.XPATH, XPATH_FILAS))
+                )
+            except Exception as exc:
+                raise ScrapeIncompleto(
+                    f"No se pudo pasar de la página {pagina} de {total_paginas}: {exc}"
+                ) from exc
+            time.sleep(0.5)   # cortesía con el servidor
+
+    if vistos != total_registros:
+        raise ScrapeIncompleto(f"Leídos {vistos} contratos de {total_registros}.")
+
+
+def _con_reintentos(funcion, *args):
+    """Repite la operación completa, con navegador nuevo, si la web falla."""
+    for intento in range(1, MAX_INTENTOS + 1):
+        try:
+            return funcion(*args)
+        except Exception as exc:
+            log.warning(f"Intento {intento}/{MAX_INTENTOS} fallido: {type(exc).__name__}: {exc}")
+            if intento == MAX_INTENTOS:
+                raise
+            time.sleep(ESPERA_REINTENTO)
+
+
+def scrape(url_perfil: str, fecha_desde: str, fecha_hasta: str = "") -> ResultadoScrape:
+    """Descarga y agrupa los contratos. Ranking vacío si no hay ninguno publicado."""
+    try:
+        return _con_reintentos(_scrape_una_vez, url_perfil, fecha_desde, fecha_hasta)
+    except SinResultados:
+        return ResultadoScrape([], 0.0, [])
+
+
+def _scrape_una_vez(url_perfil: str, fecha_desde: str, fecha_hasta: str) -> ResultadoScrape:
     log.info(f"Iniciando scrape desde {fecha_desde}")
 
     total_global                 = 0.0
@@ -252,62 +361,15 @@ def scrape(url_perfil: str, fecha_desde: str, fecha_hasta: str = "") -> tuple:
     paginas_con_error: list[int] = []
 
     driver = init_driver()
-    wait   = WebDriverWait(driver, 20)
-
     try:
-        _get_with_retry(driver, url_perfil)
+        _abrir_busqueda(driver, url_perfil, fecha_desde, fecha_hasta)
 
-        tab = wait.until(EC.element_to_be_clickable((
-            By.XPATH,
-            "//*[@id='viewns_Z7_AVEQAI930GRPE02BR764FO30G0_:perfilComp:linkPrepContratosMenores']"
-        )))
-        tab.click()
-        log.info("Tab 'Contratos Menores' pulsado.")
-
-        campo_fecha = wait.until(EC.presence_of_element_located((
-            By.XPATH,
-            "//*[@id='viewns_Z7_AVEQAI930GRPE02BR764FO30G0_:form1:textMinFecAnuncioMAQ2']"
-        )))
-        campo_fecha.clear()
-        campo_fecha.send_keys(fecha_desde)
-
-        if fecha_hasta:
-            campo_hasta = driver.find_element(
-                By.XPATH,
-                "//*[@id='viewns_Z7_AVEQAI930GRPE02BR764FO30G0_:form1:textMaxFecAnuncioMAQ']"
-            )
-            campo_hasta.clear()
-            campo_hasta.send_keys(fecha_hasta)
-            log.info(f"Fecha hasta: {fecha_hasta}")
-
-        boton = wait.until(EC.element_to_be_clickable((
-            By.XPATH,
-            "//*[@id='viewns_Z7_AVEQAI930GRPE02BR764FO30G0_:form1:busReasProc18']"
-        )))
-        boton.click()
-        log.info("Búsqueda iniciada...")
-
-        wait.until(EC.presence_of_element_located((
-            By.XPATH, "//td[contains(@class,'tdImporte')]"
-        )))
-
-        pagina = 1
-        while True:
-            log.info(f"Procesando página {pagina}...")
-            time.sleep(2)
-
+        for pagina, filas in _recorrer_paginas(driver):
             try:
-                filas = driver.find_elements(
-                    By.XPATH,
-                    "//table//tr[.//td[contains(@class,'tdImporte')]]"
-                )
                 for fila in filas:
                     celda_importe = fila.find_elements(By.XPATH, ".//td[contains(@class,'tdImporte')]")
                     celda_desc    = fila.find_elements(By.XPATH, ".//td[contains(@class,'tdTipoContratoLicOC')]")
                     celda_adj     = fila.find_elements(By.XPATH, ".//td[contains(@class,'tdFecha') and contains(@class,'textAlignLeft')]")
-
-                    if not celda_importe:
-                        continue
 
                     valor = _parse_importe(celda_importe[0].text)
                     if valor is None:
@@ -328,22 +390,6 @@ def scrape(url_perfil: str, fecha_desde: str, fecha_hasta: str = "") -> tuple:
             except Exception as e:
                 log.error(f"  ERROR en página {pagina}: {e}")
                 paginas_con_error.append(pagina)
-
-            try:
-                siguiente = WebDriverWait(driver, 5).until(
-                    EC.element_to_be_clickable((
-                        By.ID,
-                        "viewns_Z7_AVEQAI930GRPE02BR764FO30G0_:form1:siguienteLink"
-                    ))
-                )
-                driver.execute_script("arguments[0].scrollIntoView();", siguiente)
-                time.sleep(0.5)
-                siguiente.click()
-                pagina += 1
-            except Exception:
-                log.info("No hay más páginas.")
-                break
-
     finally:
         driver.quit()
 

@@ -571,15 +571,15 @@ if __name__ == "__main__":
             log.error("No se obtuvieron datos para ningún año solicitado.")
             sys.exit(1)
     else:
-        try:
-            ws = sh.worksheet(SHEET_NAME)
-        except WorksheetNotFound:
-            ws = sh.add_worksheet(title=SHEET_NAME, rows=1000, cols=10)
-
         resultado = scrape(URL_PERFIL, FECHA_DESDE, FECHA_HASTA)
         if not resultado.ranking:
+            if date.today().month == 1:
+                # En las primeras semanas del año aún puede no haber nada publicado
+                log.warning("Todavía no hay contratos publicados este año. No se modifica la hoja.")
+                sys.exit(0)
             log.error("No se obtuvo ningún dato. Abortando escritura en Sheets.")
             sys.exit(1)
+        ws = _get_ws_año(sh, int(YEAR))
         escribir_en_sheets(ws, resultado.ranking, resultado.total_global, resultado.paginas_con_error)
 
     escribir_registro_total(sh)

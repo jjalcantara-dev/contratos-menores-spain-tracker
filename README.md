@@ -37,13 +37,24 @@ Los nombres de empresa se normalizan automáticamente: `AXAPLAY, S.L.` y `AXAPLA
 Necesitas Python, Firefox y ejecutar:
 
 ```bash
-pip install selenium webdriver-manager openpyxl
+pip install selenium openpyxl
 python scraper_xlsx.py
 ```
 
 Genera `output/contratos.xlsx` con pestañas por año, Estadísticas y Registro Total. Para cargar varios años de una vez: `python scraper_xlsx.py 2012 2025`.
 
+**Exportar la ficha completa de cada contrato (CSV):**
+
+```bash
+python exportar_csv.py             # año actual
+python exportar_csv.py 2018 2026   # varios años + un CSV único con todos
+```
+
+Genera `output/contratos_detalle_<año>.csv`, una fila por contrato: objeto, descripción, fechas, NIF, importes **con y sin IVA**, CPV, duración, enlaces a los documentos, etc. Si se interrumpe, al relanzarlo continúa donde se quedó.
+
 ## Datos
+
+> Los importes de la hoja de cálculo son **sin IVA**, tal como los publica la plataforma.
 
 | Campo | Descripción |
 |-------|-------------|

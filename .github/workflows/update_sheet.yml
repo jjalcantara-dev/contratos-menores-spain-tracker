@@ -7,17 +7,29 @@ on:
   workflow_dispatch:
     # Permite lanzarlo manualmente desde GitHub Actions
 
+permissions:
+  contents: read
+  actions: write   # necesario para el paso que mantiene activo el workflow
+
 jobs:
   scrape-and-update:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
 
     steps:
+      # GitHub desactiva los cron de repos públicos tras 60 días sin actividad.
+      # Volver a activarlo en cada ejecución reinicia ese contador.
+      - name: Mantener activo el workflow
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/update_sheet.yml/enable"
+
       - name: Checkout código
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Configurar Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
           cache: 'pip'

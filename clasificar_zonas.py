@@ -98,7 +98,7 @@ ADMINISTRATIVO = re.compile(
     r"?(?:velez(?:[ -]*malaga)?|vm)\b")
 SITIO = re.compile(
     r"(?:\bc/|\b(?:calles?|calleja|avda|avenida|plaza|plazoleta|paseo|parque|barri[oa]d?a?|biblioteca|iglesia|parroquia|convento|ceip|colegio|"
-    r"ies|estadio|polideportivo|pabellon|piscina|mercado|cementerio|teatro|museo|centro historico|castillo|"
+    r"ies|estadio|polideportivo|pabellon|piscina|mercado|cementerio|teatro|museo|centro historico|nucleo urbano|casco urbano|castillo|"
     r"rotonda|jardines|camino|callejon|cuesta|edificio|edf|edif|semana santa)\b)")
 SITIO_DE_VELEZ = re.compile(SITIO.pattern + r"[^.;/]{0,60}?(?:de |en )?(?:velez(?:[ -]*malaga)?|vm)\b")
 

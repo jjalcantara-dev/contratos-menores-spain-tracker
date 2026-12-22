@@ -53,6 +53,10 @@ python exportar_csv.py --desde 21-12-2026   # solo lo publicado desde ese día
 
 Genera `output/contratos_detalle_<año>.csv`, una fila por contrato: objeto, descripción, fechas, NIF, importes **con y sin IVA**, CPV, duración, enlaces a los documentos, etc. Si se interrumpe, al relanzarlo continúa donde se quedó.
 
+## CSV público
+
+Cada domingo, la tarea `publicar_csv.yml` descarga los contratos nuevos y actualiza `contratos.csv` en la rama `datos`. No incluye NIF ni direcciones. De ahí lee el botón «Buscar novedades» del HTML de seguimiento.
+
 ## Datos
 
 > Los importes de la hoja de cálculo son **sin IVA**, tal como los publica la plataforma.

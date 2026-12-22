@@ -48,6 +48,7 @@ Genera `output/contratos.xlsx` con pestañas por año, Estadísticas y Registro 
 ```bash
 python exportar_csv.py             # año actual
 python exportar_csv.py 2018 2026   # varios años + un CSV único con todos
+python exportar_csv.py --desde 21-12-2026   # solo lo publicado desde ese día
 ```
 
 Genera `output/contratos_detalle_<año>.csv`, una fila por contrato: objeto, descripción, fechas, NIF, importes **con y sin IVA**, CPV, duración, enlaces a los documentos, etc. Si se interrumpe, al relanzarlo continúa donde se quedó.

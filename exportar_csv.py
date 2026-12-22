@@ -6,6 +6,7 @@ Uso:
     python exportar_csv.py                # año actual
     python exportar_csv.py 2023           # año concreto
     python exportar_csv.py 2012-2025      # rango completo
+    python exportar_csv.py --desde 21-12-2026   # solo lo publicado desde ese día
 
 Genera output/contratos_detalle_<año>.csv (separador ';', se abre directo en Excel).
 Con un rango genera además un CSV único: output/contratos_detalle_<inicio>-<fin>.csv
@@ -17,18 +18,20 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import re
 import sys
 import time
 import xml.etree.ElementTree as ET
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 
 from scraper_core import (
     SinResultados, URL_PERFIL, _abrir_busqueda, _con_reintentos,
-    _get_with_retry, _recorrer_paginas, init_driver, parse_años,
+    _get_with_retry, _parse_importe, _recorrer_paginas, init_driver, parse_años,
 )
 
 OUTPUT_DIR = Path("output")
@@ -125,11 +128,30 @@ def _suma(nodo, ruta: str) -> float | None:
     return sum(float(v) for v in valores) if valores else None
 
 
+def _raiz_xml(texto: str):
+    """Raíz del XML. Algunos anuncios están cortados en el propio portal:
+    en ese caso se aprovecha lo que se pudo leer.
+    """
+    try:
+        return ET.fromstring(texto.encode("utf-8"))
+    except ET.ParseError as exc:
+        parser = ET.XMLPullParser(["start"])
+        try:
+            parser.feed(texto.encode("utf-8"))
+        except ET.ParseError:
+            pass
+        _, raiz = next(iter(parser.read_events()), (None, None))
+        if raiz is None:
+            raise
+        log.warning(f"XML incompleto en origen, se usa la parte legible: {exc}")
+        return raiz
+
+
 def parsear_xml(texto: str) -> dict:
     """Extrae del anuncio de adjudicación lo que la ficha web no muestra.
     Si hay varios lotes, une los textos con ' | ' y suma los importes.
     """
-    raiz  = ET.fromstring(texto.encode("utf-8"))
+    raiz  = _raiz_xml(texto)
     proy  = "{*}ProcurementProject"
     res   = "{*}TenderResult"
     gana  = f"{res}/{{*}}WinningParty"
@@ -148,6 +170,7 @@ def parsear_xml(texto: str) -> dict:
         "Descripción":             _unir(_textos(raiz, f"{proy}/{{*}}Description")),
         "Fecha adjudicación":      _unir([f[:10] for f in _textos(raiz, f"{res}/{{*}}AwardDate")]),
         "Fecha publicación":       _unir([f[:10] for f in _textos(raiz, "{*}IssueDate")]),
+        "_ganadores":              _unir(_textos(raiz, f"{gana}/{{*}}PartyName/{{*}}Name")),
         "NIF adjudicatario":       _unir(_textos(raiz, f"{gana}/{{*}}PartyIdentification/{{*}}ID")),
         "Dirección adjudicatario": _unir(_textos(raiz, f"{gana}/{{*}}PostalAddress/{{*}}AddressLine/{{*}}Line")),
         "CP adjudicatario":        _unir(_textos(raiz, f"{gana}/{{*}}PostalAddress/{{*}}PostalZone")),
@@ -167,31 +190,57 @@ def componer_fila(campos: dict, docs: list, xml: dict) -> dict:
     """Une ficha web, enlaces a documentos y datos del XML en una fila."""
     fila = {
         CAMPOS_WEB.get(k, k.removeprefix("text_")): " ".join(v.split())
-        for k, v in campos.items() if v
+        for k, v in campos.items() if v and not k.endswith("_lotes")   # solo dicen "Ver detalle"
     }
     for col in (COL_ADJ, COL_PRESUPUESTO, COL_VALOR):
         fila[col] = _num_web(fila.get(col, ""))
     for tipo, url in docs:
+        tipo = tipo or "Otros documentos"
         fila[tipo] = f"{fila[tipo]} | {url}" if tipo in fila else url
     fila.update({k: v for k, v in xml.items() if v not in ("", None)})
+    ganadores = fila.pop("_ganadores", "")
+    fila.setdefault("Adjudicatario", ganadores)   # con lotes, la ficha no lo muestra
     return fila
 
 # ---------------------------------------------------------------------------
 # Descarga
 # ---------------------------------------------------------------------------
 
-def _listar_enlaces(url_perfil: str, desde: str, hasta: str) -> list[str]:
+def _fila_listado(fila, enlace: str) -> dict:
+    """Datos básicos del listado, por si la ficha está vacía en el portal."""
+    celda = lambda css: fila.find_element(By.CSS_SELECTOR, css).text.strip()
+    estado, _, fecha = celda("td.tdEstado").partition("\n")
+    m = re.search(r"(\d{2})/(\d{2})/(\d{4})", fecha)
+    return {
+        "Expediente":          celda("td.tdExpediente"),
+        "Objeto del contrato": celda("td.tdTipoContratoLicOC"),
+        "Estado":              estado.strip(),
+        "Fecha adjudicación":  "-".join(reversed(m.groups())) if m else "",
+        "Adjudicatario":       celda("td.tdFecha"),
+        "Tipo de contrato":    celda("td.tdTipoContrato"),
+        COL_ADJ:               _parse_importe(celda("td.tdImporte")),
+        "Enlace":              enlace,
+    }
+
+
+def _listar_contratos(url_perfil: str, desde: str, hasta: str) -> dict[str, dict]:
+    """Enlace de cada contrato → datos básicos que muestra el listado."""
     driver = init_driver()
     try:
         _abrir_busqueda(driver, url_perfil, desde, hasta)
-        enlaces = []
+        contratos = {}
         for _, filas in _recorrer_paginas(driver):
             for fila in filas:
                 a = fila.find_element(By.CSS_SELECTOR, "a[href*='detalle_licitacion']")
-                enlaces.append(a.get_attribute("href"))
-        return list(dict.fromkeys(enlaces))
+                enlace = a.get_attribute("href")
+                contratos[enlace] = _fila_listado(fila, enlace)
+        return contratos
     finally:
         driver.quit()
+
+
+def _id_evl(enlace: str) -> str:
+    return parse_qs(urlparse(enlace).query).get("idEvl", [""])[0]
 
 
 def _leer_contrato(driver, enlace: str) -> dict:
@@ -200,6 +249,11 @@ def _leer_contrato(driver, enlace: str) -> dict:
         lambda d: any(e.text.strip() for e in d.find_elements(By.CSS_SELECTOR, "[id$=':form1:text_Expediente']"))
     )
     ficha = driver.execute_script(JS_FICHA)
+
+    # A veces el portal sirve la ficha de otro contrato: detectarlo y reintentar
+    mostrado = ficha["campos"].get("text_EnlaceLicPLACE", "")
+    if _id_evl(mostrado) != _id_evl(enlace):
+        raise RuntimeError(f"El portal mostró otro contrato: {mostrado or 'sin enlace'}")
 
     anuncios = []
     for tipo, url in ficha["docs"]:
@@ -296,21 +350,37 @@ def unir_años(años: list[int]) -> Path:
 
 
 def exportar_año(year: int) -> bool:
-    """Exporta un año. Devuelve False si algún contrato no se pudo descargar."""
     hasta = "" if year >= date.today().year else f"31-12-{year}"
+    return exportar(f"01-01-{year}", hasta, str(year))
+
+
+def exportar_desde(texto: str) -> bool:
+    """Exporta lo publicado desde un día (DD-MM-AAAA) hasta hoy."""
     try:
-        enlaces = _con_reintentos(_listar_enlaces, URL_PERFIL, f"01-01-{year}", hasta)
+        dia = datetime.strptime(texto.replace("/", "-"), "%d-%m-%Y").date()
+    except ValueError:
+        sys.exit(f"Error: fecha no válida '{texto}'. Usa DD-MM-AAAA, por ejemplo 21-12-2026")
+    return exportar(f"{dia:%d-%m-%Y}", "", f"desde_{dia:%Y-%m-%d}")
+
+
+def exportar(desde: str, hasta: str, nombre: str) -> bool:
+    """Exporta un periodo. Devuelve False si alguna ficha no se pudo descargar."""
+    try:
+        contratos = _con_reintentos(_listar_contratos, URL_PERFIL, desde, hasta)
     except SinResultados:
-        log.warning(f"Año {year}: sin contratos publicados, se omite.")
+        log.warning(f"{nombre}: sin contratos publicados, se omite.")
         return True
 
-    progreso = OUTPUT_DIR / f"contratos_detalle_{year}.progreso.jsonl"
-    filas, fallidos = descargar_detalles(enlaces, progreso)
-    ruta = OUTPUT_DIR / f"contratos_detalle_{year}.csv"
+    progreso = OUTPUT_DIR / f"contratos_detalle_{nombre}.progreso.jsonl"
+    filas, fallidos = descargar_detalles(list(contratos), progreso)
+    for enlace in fallidos:
+        log.warning(f"{contratos[enlace]['Expediente']}: ficha no disponible, solo datos del listado.")
+        filas.append(contratos[enlace])
+    ruta = OUTPUT_DIR / f"contratos_detalle_{nombre}.csv"
     escribir_csv(filas, ruta)
-    log.info(f"{ruta}: {len(filas)} de {len(enlaces)} contratos.")
+    log.info(f"{ruta}: {len(filas)} de {len(contratos)} contratos.")
     if fallidos:
-        log.error(f"Año {year}: faltan {len(fallidos)} contratos. Vuelve a lanzarlo para completarlos.")
+        log.error(f"{nombre}: {len(fallidos)} contratos sin ficha completa. Vuelve a lanzarlo para reintentarlos.")
         return False
     progreso.unlink(missing_ok=True)
     return True
@@ -319,6 +389,10 @@ def exportar_año(year: int) -> bool:
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     OUTPUT_DIR.mkdir(exist_ok=True)
+    if sys.argv[1:2] == ["--desde"]:
+        if len(sys.argv) != 3:
+            sys.exit("Uso: python exportar_csv.py --desde DD-MM-AAAA")
+        sys.exit(0 if exportar_desde(sys.argv[2]) else 1)
     años       = parse_años(sys.argv[1:])
     resultados = [exportar_año(y) for y in años]
     if len(años) > 1:

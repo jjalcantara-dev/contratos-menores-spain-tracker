@@ -90,3 +90,34 @@ def test_descarga_se_detiene_si_el_portal_no_responde(tmp_path, monkeypatch, sin
     enlaces = [str(i) for i in range(20)]
     assert ex.descargar_detalles(enlaces, tmp_path / "p.jsonl") == ([], enlaces)
     assert leer.call_count == ex.MAX_FALLOS_SEGUIDOS
+
+
+def test_xml_cortado_aprovecha_lo_legible():
+    completo = _xml(("B1", "100", "121"))
+    d = ex.parsear_xml(completo[:completo.index("<cbc:PayableAmount>") + 8])
+    assert (d["NIF adjudicatario"], d["Fecha adjudicación"]) == ("B1", "2026-09-14")
+    assert d["Importe adjudicación CON IVA (€)"] is None
+
+
+def test_detecta_ficha_de_otro_contrato(monkeypatch):
+    monkeypatch.setattr(ex, "_get_with_retry", MagicMock())
+    monkeypatch.setattr(ex, "WebDriverWait", MagicMock())
+    base = "https://x/wps/poc?uri=deeplink:detalle_licitacion&idEvl="
+    driver = MagicMock()
+    driver.execute_script.return_value = {
+        "campos": {"text_Expediente": "1", "text_EnlaceLicPLACE": base + "B%3D"}, "docs": []}
+    with pytest.raises(RuntimeError, match="otro contrato"):
+        ex._leer_contrato(driver, base + "A%3D")
+    assert ex._leer_contrato(driver, base + "B%3D")["Expediente"] == "1"
+
+
+def test_exportar_desde_una_fecha(tmp_path, monkeypatch):
+    listar = MagicMock(return_value={"u1": {"Expediente": "1"}})
+    monkeypatch.setattr(ex, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(ex, "_listar_contratos", listar)
+    monkeypatch.setattr(ex, "descargar_detalles", lambda e, p: ([{"Expediente": "1"}], []))
+    assert ex.exportar_desde("21/12/2026")
+    assert listar.call_args.args[1:] == ("21-12-2026", "")
+    assert (tmp_path / "contratos_detalle_desde_2026-12-21.csv").exists()
+    with pytest.raises(SystemExit):
+        ex.exportar_desde("2026-12-21")
